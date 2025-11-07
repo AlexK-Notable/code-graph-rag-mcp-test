@@ -329,6 +329,93 @@ function normalizeInputPath(rawPath?: string | null): string | undefined {
   return normalize(target);
 }
 
+/**
+ * SECURITY FIX: Safely count source files in a directory without shell injection
+ * Replaces vulnerable execSync calls with Node.js filesystem APIs
+ */
+async function countSourceFilesSecurely(targetDir: string): Promise<number> {
+  const { readdir } = await import("node:fs/promises");
+  const sourceExtensions = new Set([".js", ".ts", ".py", ".java", ".cpp", ".c", ".go", ".rs"]);
+
+  let count = 0;
+
+  async function walkDirectory(dir: string, depth = 0): Promise<void> {
+    // Prevent infinite recursion and symlink loops
+    if (depth > 50) return;
+
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name);
+
+        try {
+          if (entry.isDirectory()) {
+            // Skip common large directories to avoid hanging
+            const skipDirs = ["node_modules", ".git", "dist", "build", "out", ".next", "coverage"];
+            if (!skipDirs.includes(entry.name)) {
+              await walkDirectory(fullPath, depth + 1);
+            }
+          } else if (entry.isFile()) {
+            const ext = entry.name.slice(entry.name.lastIndexOf("."));
+            if (sourceExtensions.has(ext)) {
+              count++;
+            }
+          }
+        } catch (err) {}
+      }
+    } catch (err) {
+      // Skip directories we can't read
+      return;
+    }
+  }
+
+  await walkDirectory(targetDir);
+  return count;
+}
+
+/**
+ * SECURITY FIX: Safely calculate directory size without shell injection
+ * Replaces vulnerable execSync calls with Node.js filesystem APIs
+ */
+async function calculateDirectorySizeSecurely(targetDir: string): Promise<number> {
+  const { readdir, stat } = await import("node:fs/promises");
+
+  let totalSize = 0;
+
+  async function walkDirectory(dir: string, depth = 0): Promise<void> {
+    // Prevent infinite recursion and symlink loops
+    if (depth > 50) return;
+
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+
+      for (const entry of entries) {
+        const fullPath = join(dir, entry.name);
+
+        try {
+          if (entry.isDirectory()) {
+            // Skip common large directories
+            const skipDirs = ["node_modules", ".git", "dist", "build", "out", ".next", "coverage"];
+            if (!skipDirs.includes(entry.name)) {
+              await walkDirectory(fullPath, depth + 1);
+            }
+          } else if (entry.isFile() || entry.isSymbolicLink()) {
+            const stats = await stat(fullPath);
+            totalSize += stats.size;
+          }
+        } catch (err) {}
+      }
+    } catch (err) {
+      // Skip directories we can't read
+      return;
+    }
+  }
+
+  await walkDirectory(targetDir);
+  return totalSize;
+}
+
 // TASK-001: Initialize YAML configuration system
 const config = initializeConfig();
 
@@ -1051,13 +1138,9 @@ async function executeToolCall(name: string, args: unknown, requestId: string, s
         const enhancedExcludePatterns = [...excludePatterns];
 
         // Check codebase size and add adaptive patterns
+        // SECURITY FIX: Use safe filesystem APIs instead of shell commands
         try {
-          const { execSync } = await import("node:child_process");
-          const fileCount = execSync(
-            `find "${targetDir}" -type f \\( -name "*.js" -o -name "*.ts" -o -name "*.py" -o -name "*.java" -o -name "*.cpp" -o -name "*.c" -o -name "*.go" -o -name "*.rs" \\) | wc -l`,
-            { encoding: "utf8" },
-          ).trim();
-          const numFiles = parseInt(fileCount, 10);
+          const numFiles = await countSourceFilesSecurely(targetDir);
 
           logger.info(
             "INDEXING",
@@ -1067,9 +1150,8 @@ async function executeToolCall(name: string, args: unknown, requestId: string, s
           );
 
           // Adjust resource allocation based on codebase size
-          const { execSync: execSync2 } = await import("node:child_process");
-          const projectSizeBytes = execSync2(`du -sb "${targetDir}" | cut -f1`, { encoding: "utf8" }).trim();
-          const projectSizeMB = Math.floor(parseInt(projectSizeBytes, 10) / (1024 * 1024));
+          const projectSizeBytes = await calculateDirectorySizeSecurely(targetDir);
+          const projectSizeMB = Math.floor(projectSizeBytes / (1024 * 1024));
           resourceManager.adjustForCodebaseSize(numFiles, projectSizeMB);
 
           // For very large codebases (>2000 files), add more aggressive patterns
@@ -1228,22 +1310,17 @@ async function executeToolCall(name: string, args: unknown, requestId: string, s
         const enhancedExcludePatterns = [...(excludePatterns || [])];
 
         // Adaptive patterns as in index tool
+        // SECURITY FIX: Use safe filesystem APIs instead of shell commands
         try {
-          const { execSync } = await import("node:child_process");
-          const fileCount = execSync(
-            `find "${targetDir}" -type f \\( -name "*.js" -o -name "*.ts" -o -name "*.py" -o -name "*.java" -o -name "*.cpp" -o -name "*.c" -o -name "*.go" -o -name "*.rs" \\) | wc -l`,
-            { encoding: "utf8" },
-          ).trim();
-          const numFiles = parseInt(fileCount, 10);
+          const numFiles = await countSourceFilesSecurely(targetDir);
           logger.info(
             "INDEXING",
             `Detected ${numFiles} source files in codebase (clean_index)`,
             { directory: targetDir, fileCount: numFiles },
             requestId,
           );
-          const { execSync: execSync2 } = await import("node:child_process");
-          const projectSizeBytes = execSync2(`du -sb "${targetDir}" | cut -f1`, { encoding: "utf8" }).trim();
-          const projectSizeMB = Math.floor(parseInt(projectSizeBytes, 10) / (1024 * 1024));
+          const projectSizeBytes = await calculateDirectorySizeSecurely(targetDir);
+          const projectSizeMB = Math.floor(projectSizeBytes / (1024 * 1024));
           resourceManager.adjustForCodebaseSize(numFiles, projectSizeMB);
           if (numFiles > 2000) {
             enhancedExcludePatterns.push(
